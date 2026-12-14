@@ -6,3 +6,4 @@ Software/SmartRoom_scheme/src/Secret_keys.cpp
 Software/SmartRoom_Led_Strip/.vscode/settings.json
 /Hardware/SmartRoom_Desk_lamp/OldVersions
 /Hardware/SmartRoom_Desk_lamp/Parts/OldVersions
+Software/SmartRoom_Desk_lamp/SmartLamp/src/Secret_keys.cpp
