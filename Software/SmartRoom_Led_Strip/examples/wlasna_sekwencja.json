@@ -1,0 +1,12 @@
+{
+  "target": "both",
+  "effect": "sequence",
+  "brightness": 50,
+  "on_finish": "loop",
+  "keyframes": [
+    [0, "#FF5500", 20],
+    [6, "#FFAD33", 95],
+    [14, "#FF8800", 50],
+    [20, "#FF5500", 20]
+  ]
+}

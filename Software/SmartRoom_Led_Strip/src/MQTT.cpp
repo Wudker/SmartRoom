@@ -1,320 +1,174 @@
 #include "MQTT.h"
 #include "LEDs.h"
 #include "Secret_keys.h"
-
-#include <Arduino.h>
-#include <PubSubClient.h>
 #include <WiFi.h>
-#include <cctype>
-#include <cstdio>
-#include <cstdlib>
+#include <PubSubClient.h>
 #include <cstring>
+#include <cstdlib>
+#include <cctype>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 
 namespace {
+constexpr char ROOT[] = "smartroom/workshop/led_";
+constexpr char ONLINE[] = "smartroom/workshop/led_controller/availability";
+constexpr char SET[] = "smartroom/workshop/led_controller/scene/set";
+constexpr char ACK[] = "smartroom/workshop/led_controller/scene/ack";
+WiFiClient net;
+PubSubClient mqtt(net);
+SemaphoreHandle_t done;
+bool connecting = false, ready = false;
 
-constexpr int MQTT_PORT = 1883;
-constexpr unsigned long MQTT_RETRY_MS = 5000UL;
-
-const char* TOPIC_AVAILABILITY = "smartroom/workshop/led_controller/availability";
-
-const char* TOPIC_SHELF_SET = "smartroom/workshop/led_shelf/set";
-const char* TOPIC_SHELF_STATE = "smartroom/workshop/led_shelf/state";
-const char* TOPIC_SHELF_BRIGHTNESS_SET = "smartroom/workshop/led_shelf/brightness/set";
-const char* TOPIC_SHELF_BRIGHTNESS_STATE = "smartroom/workshop/led_shelf/brightness/state";
-const char* TOPIC_SHELF_CURRENT_EFFECT_STATE = "smartroom/workshop/led_shelf/effect/current/state";
-
-const char* TOPIC_BED_SET = "smartroom/workshop/led_bed/set";
-const char* TOPIC_BED_STATE = "smartroom/workshop/led_bed/state";
-const char* TOPIC_BED_BRIGHTNESS_SET = "smartroom/workshop/led_bed/brightness/set";
-const char* TOPIC_BED_BRIGHTNESS_STATE = "smartroom/workshop/led_bed/brightness/state";
-const char* TOPIC_BED_COLOR_SET = "smartroom/workshop/led_bed/color/set";
-const char* TOPIC_BED_COLOR_STATE = "smartroom/workshop/led_bed/color/state";
-const char* TOPIC_BREATH_PERIOD_SET = "smartroom/workshop/led_bed/breath_period_s/set";
-const char* TOPIC_BREATH_PERIOD_STATE = "smartroom/workshop/led_bed/breath_period_s/state";
-
-struct EffectTopics {
-    ShelfEffect effect;
-    const char* set_topic;
-    const char* state_topic;
-};
-
-const EffectTopics EFFECT_TOPICS[SHELF_EFFECT_COUNT] = {
-    {ShelfEffect::COMET,
-     "smartroom/workshop/led_shelf/effect/comet/set",
-     "smartroom/workshop/led_shelf/effect/comet/state"},
-    {ShelfEffect::RAINBOW,
-     "smartroom/workshop/led_shelf/effect/rainbow/set",
-     "smartroom/workshop/led_shelf/effect/rainbow/state"},
-    {ShelfEffect::REACTOR_GATE,
-     "smartroom/workshop/led_shelf/effect/reactor_gate/set",
-     "smartroom/workshop/led_shelf/effect/reactor_gate/state"},
-    {ShelfEffect::ARC_REACTOR,
-     "smartroom/workshop/led_shelf/effect/arc_reactor/set",
-     "smartroom/workshop/led_shelf/effect/arc_reactor/state"},
-    {ShelfEffect::REPULSOR_CHARGE,
-     "smartroom/workshop/led_shelf/effect/repulsor_charge/set",
-     "smartroom/workshop/led_shelf/effect/repulsor_charge/state"},
-    {ShelfEffect::SUIT_BOOT,
-     "smartroom/workshop/led_shelf/effect/suit_boot/set",
-     "smartroom/workshop/led_shelf/effect/suit_boot/state"},
-    {ShelfEffect::BREATH,
-     "smartroom/workshop/led_shelf/effect/breath/set",
-     "smartroom/workshop/led_shelf/effect/breath/state"}
-};
-
-WiFiClient wifi_client;
-PubSubClient mqtt_client(wifi_client);
-unsigned long last_mqtt_attempt = 0;
-
-struct StateCache {
-    bool valid;
-    bool shelf_enabled;
-    bool bed_enabled;
-    uint8_t shelf_brightness;
-    uint8_t bed_brightness;
-    uint32_t bed_color;
-    uint8_t breath_period;
-    ShelfEffect current_effect;
-    bool effects[SHELF_EFFECT_COUNT];
-};
-
-StateCache state_cache = {};
-
-bool read_on_off_payload(const byte* payload, unsigned int length, bool& value)
-{
-    if (length != 1 || (payload[0] != '0' && payload[0] != '1')) {
+bool numeric(const char *p, unsigned limit) {
+    if (!*p || strlen(p) > 3)
         return false;
-    }
-
-    value = payload[0] == '1';
-    return true;
-}
-
-bool read_uint_payload(const byte* payload, unsigned int length,
-                       unsigned long max_value, uint8_t& value)
-{
-    if (length == 0 || length > 3) {
-        return false;
-    }
-
-    char buffer[4] = {};
-    for (unsigned int i = 0; i < length; ++i) {
-        if (!isdigit(static_cast<unsigned char>(payload[i]))) {
+    for (const char *t = p; *t; t++)
+        if (!isdigit((unsigned char)*t))
             return false;
-        }
-        buffer[i] = static_cast<char>(payload[i]);
-    }
-
-    const unsigned long parsed = strtoul(buffer, nullptr, 10);
-    if (parsed > max_value) {
-        return false;
-    }
-
-    value = static_cast<uint8_t>(parsed);
-    return true;
+    return strtoul(p, nullptr, 10) <= limit;
 }
-
-bool read_color_payload(const byte* payload, unsigned int length, uint32_t& rgb)
-{
-    const unsigned int offset = length == 7 && payload[0] == '#' ? 1 : 0;
-    if (length - offset != 6) {
-        return false;
-    }
-
-    char buffer[7] = {};
-    for (unsigned int i = 0; i < 6; ++i) {
-        const char value = static_cast<char>(payload[i + offset]);
-        if (!isxdigit(static_cast<unsigned char>(value))) {
-            return false;
-        }
-        buffer[i] = value;
-    }
-
-    rgb = strtoul(buffer, nullptr, 16);
-    return true;
-}
-
-bool publish_bool(const char* topic, bool value)
-{
-    return mqtt_client.publish(topic, value ? "1" : "0", true);
-}
-
-bool publish_uint(const char* topic, uint8_t value)
-{
-    char payload[4];
-    snprintf(payload, sizeof(payload), "%u", value);
-    return mqtt_client.publish(topic, payload, true);
-}
-
-bool publish_color(const char* topic, uint32_t rgb)
-{
-    char payload[7];
-    snprintf(payload, sizeof(payload), "%06lX", static_cast<unsigned long>(rgb));
-    return mqtt_client.publish(topic, payload, true);
-}
-
-void publish_state_changes(bool force)
-{
-    const bool shelf_enabled = is_led_shelf_enabled();
-    const bool bed_enabled = is_led_bed_enabled();
-    const uint8_t shelf_brightness = get_led_shelf_brightness();
-    const uint8_t bed_brightness = get_led_bed_brightness();
-    const uint32_t bed_color = get_led_bed_color();
-    const uint8_t breath_period = get_breath_period_s();
-    const ShelfEffect current_effect = get_current_shelf_effect();
-
-    if (force || !state_cache.valid || state_cache.shelf_enabled != shelf_enabled) {
-        publish_bool(TOPIC_SHELF_STATE, shelf_enabled);
-        state_cache.shelf_enabled = shelf_enabled;
-    }
-    if (force || !state_cache.valid || state_cache.bed_enabled != bed_enabled) {
-        publish_bool(TOPIC_BED_STATE, bed_enabled);
-        state_cache.bed_enabled = bed_enabled;
-    }
-    if (force || !state_cache.valid || state_cache.shelf_brightness != shelf_brightness) {
-        publish_uint(TOPIC_SHELF_BRIGHTNESS_STATE, shelf_brightness);
-        state_cache.shelf_brightness = shelf_brightness;
-    }
-    if (force || !state_cache.valid || state_cache.bed_brightness != bed_brightness) {
-        publish_uint(TOPIC_BED_BRIGHTNESS_STATE, bed_brightness);
-        state_cache.bed_brightness = bed_brightness;
-    }
-    if (force || !state_cache.valid || state_cache.bed_color != bed_color) {
-        publish_color(TOPIC_BED_COLOR_STATE, bed_color);
-        state_cache.bed_color = bed_color;
-    }
-    if (force || !state_cache.valid || state_cache.breath_period != breath_period) {
-        publish_uint(TOPIC_BREATH_PERIOD_STATE, breath_period);
-        state_cache.breath_period = breath_period;
-    }
-    if (force || !state_cache.valid || state_cache.current_effect != current_effect) {
-        mqtt_client.publish(TOPIC_SHELF_CURRENT_EFFECT_STATE,
-                            get_shelf_effect_name(current_effect), true);
-        state_cache.current_effect = current_effect;
-    }
-
-    for (uint8_t i = 0; i < SHELF_EFFECT_COUNT; ++i) {
-        const bool enabled = is_shelf_effect_enabled(EFFECT_TOPICS[i].effect);
-        if (force || !state_cache.valid || state_cache.effects[i] != enabled) {
-            publish_bool(EFFECT_TOPICS[i].state_topic, enabled);
-            state_cache.effects[i] = enabled;
-        }
-    }
-
-    state_cache.valid = true;
-}
-
-void mqtt_callback(char* topic, byte* payload, unsigned int length)
-{
-    bool enabled = false;
-
-    if (strcmp(topic, TOPIC_SHELF_SET) == 0) {
-        if (read_on_off_payload(payload, length, enabled)) {
-            set_led_shelf_enabled(enabled);
-        }
+void receive(char *topic, byte *payload, unsigned length) {
+    if (!strcmp(topic, SET)) {
+        led::Command cmd;
+        bool ok = led::parse((const char *)payload, length, cmd);
+        if (ok)
+            runScene(cmd);
+        char reply[100];
+        snprintf(reply, sizeof reply, "{\"id\":\"%s\",\"ok\":%s}", cmd.id, ok ? "true" : "false");
+        mqtt.publish(ACK, reply, false);
         return;
     }
-    if (strcmp(topic, TOPIC_BED_SET) == 0) {
-        if (read_on_off_payload(payload, length, enabled)) {
-            set_led_bed_enabled(enabled);
-        }
+    if (strncmp(topic, ROOT, strlen(ROOT)) || !length || length > 7 || memchr(payload, 0, length))
         return;
-    }
-
-    uint8_t value = 0;
-    if (strcmp(topic, TOPIC_SHELF_BRIGHTNESS_SET) == 0) {
-        if (read_uint_payload(payload, length, 255, value)) {
-            set_led_shelf_brightness(value);
-        }
+    char v[8] = {};
+    memcpy(v, payload, length);
+    const char *path = topic + strlen(ROOT);
+    bool isBed = !strncmp(path, "bed/", 4);
+    if (!isBed && strncmp(path, "shelf/", 6))
         return;
-    }
-    if (strcmp(topic, TOPIC_BED_BRIGHTNESS_SET) == 0) {
-        if (read_uint_payload(payload, length, 255, value)) {
-            set_led_bed_brightness(value);
-        }
-        return;
-    }
-    if (strcmp(topic, TOPIC_BREATH_PERIOD_SET) == 0) {
-        if (read_uint_payload(payload, length, 10, value)) {
-            set_breath_period_s(value);
-        }
-        return;
-    }
-
-    if (strcmp(topic, TOPIC_BED_COLOR_SET) == 0) {
-        uint32_t rgb = 0;
-        if (read_color_payload(payload, length, rgb)) {
-            set_led_bed_color(rgb);
-        }
-        return;
-    }
-
-    for (const EffectTopics& effect_topics : EFFECT_TOPICS) {
-        if (strcmp(topic, effect_topics.set_topic) == 0) {
-            if (read_on_off_payload(payload, length, enabled) &&
-                !set_shelf_effect_enabled(effect_topics.effect, enabled)) {
-                Serial.println("At least one shelf effect must remain enabled.");
-            }
+    path += isBed ? 4 : 6;
+    auto &ch = isBed ? bed : shelf;
+    if (!strcmp(path, "set") && length == 1 && numeric(v, 1))
+        setPower(ch, *v == '1');
+    else if (!strcmp(path, "brightness/set") && numeric(v, 255))
+        setLevel(ch, atoi(v));
+    else if (!strcmp(path, "order/set"))
+        changeOrder(isBed, v);
+    else if (!strcmp(path, "color/set")) {
+        const char *hex = v + (*v == '#');
+        if (strlen(hex) != 6)
             return;
+        for (int i = 0; i < 6; i++)
+            if (!isxdigit((unsigned char)hex[i]))
+                return;
+        setColor(ch, strtoul(hex, nullptr, 16));
+    } else if (isBed && !strcmp(path, "breath_period_s/set") && numeric(v, 10))
+        setPeriod(atoi(v));
+    else if (!isBed && length == 1 && numeric(v, 1)) {
+        for (int i = 0; i < 7; i++) {
+            char key[64];
+            snprintf(key, sizeof key, "effect/%s/set", led::names[i]);
+            if (!strcmp(path, key))
+                selectPlaylist(i, *v == '1');
         }
     }
-
-    Serial.println("Unknown MQTT topic or invalid payload.");
 }
-
-void subscribe_topics()
-{
-    mqtt_client.subscribe(TOPIC_SHELF_SET);
-    mqtt_client.subscribe(TOPIC_BED_SET);
-    mqtt_client.subscribe(TOPIC_SHELF_BRIGHTNESS_SET);
-    mqtt_client.subscribe(TOPIC_BED_BRIGHTNESS_SET);
-    mqtt_client.subscribe(TOPIC_BED_COLOR_SET);
-    mqtt_client.subscribe(TOPIC_BREATH_PERIOD_SET);
-
-    for (const EffectTopics& effect_topics : EFFECT_TOPICS) {
-        mqtt_client.subscribe(effect_topics.set_topic);
-    }
-}
-
-void connect_mqtt()
-{
-    last_mqtt_attempt = millis();
-
-    if (WiFi.status() != WL_CONNECTED) {
-        WiFi.reconnect();
+// Wysyłka zmian, bez publikowania klatek animacji.
+char last[20][32] = {};
+void report(int slot, const char *name, const char *field, const char *value) {
+    if (!strcmp(last[slot], value))
         return;
-    }
-
-    if (!mqtt_client.connect("SmartRoom_LED_STRIPS",
-                             TOPIC_AVAILABILITY, 1, true, "offline")) {
-        return;
-    }
-
-    subscribe_topics();
-    mqtt_client.publish(TOPIC_AVAILABILITY, "online", true);
-    state_cache.valid = false;
-    publish_state_changes(true);
+    char topic[120];
+    snprintf(topic, sizeof topic, "%s%s/%sstate", ROOT, name, field);
+    if (mqtt.publish(topic, value, true))
+        snprintf(last[slot], sizeof last[slot], "%s", value);
 }
-
+void states() {
+    uint32_t now = millis();
+    for (auto ch : {&shelf, &bed}) {
+        const char *name = ch->bed ? "bed" : "shelf";
+        int slot = ch->bed ? 5 : 0;
+        char value[24];
+        report(slot, name, "", ch->on ? "1" : "0");
+        snprintf(value, sizeof value, "%d", ch->scene.brightness);
+        report(slot + 1, name, "brightness/", value);
+        snprintf(value, sizeof value, "%06lX", (unsigned long)ch->scene.color);
+        report(slot + 2, name, "color/", value);
+        report(slot + 3, name, "effect/current/", led::names[ch->active(now)]);
+        snprintf(value, sizeof value, "%lu", (unsigned long)ch->left(now));
+        report(slot + 4, name, "remaining_s/", value);
+    }
+    for (int i = 0; i < 7; i++) {
+        char field[64];
+        snprintf(field, sizeof field, "effect/%s/", led::names[i]);
+        report(10 + i, "shelf", field, shelf.playlist & (1 << i) ? "1" : "0");
+    }
+    report(18, "shelf", "order/", channelOrder(false));
+    report(19, "bed", "order/", channelOrder(true));
+    char text[8];
+    snprintf(text, sizeof text, "%u", breathPeriod);
+    report(17, "bed", "breath_period_s/", text);
+}
+bool subscribeAll() {
+    if (!mqtt.subscribe(SET))
+        return false;
+    for (auto key : {"shelf/set", "bed/set", "shelf/brightness/set", "bed/brightness/set",
+                     "shelf/color/set", "bed/color/set", "bed/order/set", "shelf/order/set",
+                     "bed/breath_period_s/set", "shelf/effect/+/set"}) {
+        char topic[96];
+        snprintf(topic, sizeof topic, "%s%s", ROOT, key);
+        if (!mqtt.subscribe(topic))
+            return false;
+    }
+    return true;
+}
+void reconnect(void *) {
+    mqtt.connect("SmartRoom_LED_STRIPS", ONLINE, 1, true, "offline");
+    xSemaphoreGive(done);
+    vTaskDelete(nullptr);
+}
 } // namespace
-
-void mqtt_begin()
-{
-    mqtt_client.setServer(mqttBroker_ip, MQTT_PORT);
-    mqtt_client.setCallback(mqtt_callback);
-    mqtt_client.setBufferSize(512);
-    connect_mqtt();
+void mqtt_begin() {
+    mqtt.setServer(mqttBroker_ip, 1883);
+    mqtt.setCallback(receive);
+    mqtt.setSocketTimeout(2);
+    ready = mqtt.setBufferSize(2304);
+    done = xSemaphoreCreateBinary();
+    ready = ready && done != nullptr;
 }
-
-void mqtt_loop()
-{
-    if (!mqtt_client.connected()) {
-        if (millis() - last_mqtt_attempt >= MQTT_RETRY_MS) {
-            connect_mqtt();
+void mqtt_loop() {
+    if (!ready)
+        return;
+    static uint32_t lastAttempt = millis();
+    if (connecting) {
+        if (xSemaphoreTake(done, 0) != pdTRUE)
+            return;
+        connecting = false;
+        if (mqtt.connected()) {
+            memset(last, 0, sizeof last);
+            if (!subscribeAll() || !mqtt.publish(ONLINE, "online", true)) {
+                mqtt.disconnect();
+                return;
+            }
+            states();
         }
+    }
+    if (!mqtt.connected()) {
+        if (millis() - lastAttempt < 10000)
+            return;
+        lastAttempt = millis();
+        if (WiFi.status() != WL_CONNECTED) {
+            Serial.printf("Waiting for WiFi. Status: %d\n",
+                        WiFi.status());
+            return;
+}
+        connecting = xTaskCreate(reconnect, "led-mqtt", 5120, nullptr, 1, nullptr) == pdPASS;
         return;
     }
-
-    mqtt_client.loop();
-    publish_state_changes(false);
+    static uint32_t lastReport = millis() - 50u;
+    if (mqtt.loop() && millis() - lastReport >= 50) {
+        lastReport = millis();
+        states();
+    }
 }

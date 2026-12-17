@@ -10,3 +10,5 @@ constexpr uint8_t PULSE_PIN    = 8;
 
 void pins_init();
 void wifi_init();
+void pins_loop();
+
